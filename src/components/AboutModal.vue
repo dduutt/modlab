@@ -83,7 +83,7 @@ async function handleCheckUpdate() {
 }
 
 function getPortableDownloadUrl(): string {
-  const version = updateInfo.value?.version || props.currentVersion || '0.2.1';
+  const version = updateInfo.value?.version || props.currentVersion || '0.2.2';
   const tag = version.startsWith('v') ? version : `v${version}`;
   return `https://update.lecoo.xyz/dduutt/modlab/download/${tag}/Modlab-windows-x64.exe`;
 }
