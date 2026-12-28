@@ -143,9 +143,9 @@ jobs:
 
       - name: Preheat Update Cache
         run: |
-          Write-Host "Preheating edge cache at update.dduu.cloud..."
+          Write-Host "Preheating edge cache at update.lecoo.xyz..."
           try {
-            Invoke-WebRequest -Uri "https://update.dduu.cloud/dduutt/modlab/latest.json" -Method Head -TimeoutSec 10 -ErrorAction SilentlyContinue
+            Invoke-WebRequest -Uri "https://update.lecoo.xyz/dduutt/modlab/latest.json" -Method Head -TimeoutSec 10 -ErrorAction SilentlyContinue
           } catch {
             Write-Host "Edge cache preheat ping completed."
           }
