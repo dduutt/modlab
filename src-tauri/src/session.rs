@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc;
 use tokio::time;
 use tokio_modbus::client::Context as ModbusContext;
@@ -316,6 +316,84 @@ fn check_bounds(start: u16, count: u16, max_count: u16) -> Result<(), ExceptionC
     Ok(())
 }
 
+fn handle_slave_request(
+    memory: &Arc<RwLock<HashMap<u16, u16>>>,
+    event_sender: &mpsc::Sender<SessionEvent>,
+    req: Request<'static>,
+) -> Result<Response, ExceptionCode> {
+    match req {
+        Request::ReadHoldingRegisters(start, count) => {
+            check_bounds(start, count, 125).map(|_| {
+                let mem = memory.read().unwrap();
+                let values: Vec<u16> = (0..count).map(|i| *mem.get(&(start + i)).unwrap_or(&0)).collect();
+                Response::ReadHoldingRegisters(values)
+            })
+        }
+        Request::ReadInputRegisters(start, count) => {
+            check_bounds(start, count, 125).map(|_| {
+                let mem = memory.read().unwrap();
+                let values: Vec<u16> = (0..count).map(|i| *mem.get(&(start + i)).unwrap_or(&0)).collect();
+                Response::ReadInputRegisters(values)
+            })
+        }
+        Request::WriteSingleRegister(addr, val) => {
+            {
+                let mut mem = memory.write().unwrap();
+                mem.insert(addr, val);
+            }
+            let mut update_map = HashMap::new();
+            update_map.insert(addr, val);
+            let _ = event_sender.try_send(SessionEvent::DataUpdated(update_map));
+            Ok(Response::WriteSingleRegister(addr, val))
+        }
+        Request::WriteMultipleRegisters(start, vals) => {
+            let count = vals.len() as u16;
+            match check_bounds(start, count, 123) {
+                Ok(_) => {
+                    let mut update_map = HashMap::new();
+                    {
+                        let mut mem = memory.write().unwrap();
+                        for (i, val) in vals.iter().copied().enumerate() {
+                            let addr = start + i as u16;
+                            mem.insert(addr, val);
+                            update_map.insert(addr, val);
+                        }
+                    }
+                    let _ = event_sender.try_send(SessionEvent::DataUpdated(update_map));
+                    Ok(Response::WriteMultipleRegisters(start, count))
+                }
+                Err(e) => Err(e),
+            }
+        }
+        Request::ReadCoils(start, count) => {
+            check_bounds(start, count, 2000).map(|_| {
+                let mem = memory.read().unwrap();
+                let values: Vec<bool> = (0..count).map(|i| mem.get(&(start + i)).copied().unwrap_or(0) != 0).collect();
+                Response::ReadCoils(values)
+            })
+        }
+        Request::ReadDiscreteInputs(start, count) => {
+            check_bounds(start, count, 2000).map(|_| {
+                let mem = memory.read().unwrap();
+                let values: Vec<bool> = (0..count).map(|i| mem.get(&(start + i)).copied().unwrap_or(0) != 0).collect();
+                Response::ReadDiscreteInputs(values)
+            })
+        }
+        Request::WriteSingleCoil(addr, val) => {
+            let int_val = if val { 1 } else { 0 };
+            {
+                let mut mem = memory.write().unwrap();
+                mem.insert(addr, int_val);
+            }
+            let mut update_map = HashMap::new();
+            update_map.insert(addr, int_val);
+            let _ = event_sender.try_send(SessionEvent::DataUpdated(update_map));
+            Ok(Response::WriteSingleCoil(addr, val))
+        }
+        _ => Err(ExceptionCode::IllegalFunction),
+    }
+}
+
 #[derive(Clone)]
 struct SlaveService {
     client_id: usize,
@@ -342,80 +420,215 @@ impl Service for SlaveService {
                 info.last_request_at = Some(now);
             }
         }
+        ready(handle_slave_request(&self.memory, &self.event_sender, req))
+    }
+}
 
-        let res = match req {
-            Request::ReadHoldingRegisters(start, count) => {
-                check_bounds(start, count, 125).map(|_| {
-                    let mem = self.memory.read().unwrap();
-                    let values: Vec<u16> = (0..count).map(|i| *mem.get(&(start + i)).unwrap_or(&0)).collect();
-                    Response::ReadHoldingRegisters(values)
-                })
+fn crc16_modbus(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0xFFFF;
+    for &b in data {
+        crc ^= b as u16;
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xA001;
+            } else {
+                crc >>= 1;
             }
-            Request::ReadInputRegisters(start, count) => {
-                check_bounds(start, count, 125).map(|_| {
-                    let mem = self.memory.read().unwrap();
-                    let values: Vec<u16> = (0..count).map(|i| *mem.get(&(start + i)).unwrap_or(&0)).collect();
-                    Response::ReadInputRegisters(values)
-                })
-            }
-            Request::WriteSingleRegister(addr, val) => {
-                {
-                    let mut mem = self.memory.write().unwrap();
-                    mem.insert(addr, val);
-                }
-                let mut update_map = HashMap::new();
-                update_map.insert(addr, val);
-                let _ = self.event_sender.try_send(SessionEvent::DataUpdated(update_map));
-                Ok(Response::WriteSingleRegister(addr, val))
-            }
-            Request::WriteMultipleRegisters(start, vals) => {
-                let count = vals.len() as u16;
-                match check_bounds(start, count, 123) {
-                    Ok(_) => {
-                        let mut update_map = HashMap::new();
-                        {
-                            let mut mem = self.memory.write().unwrap();
-                            for (i, val) in vals.iter().copied().enumerate() {
-                                let addr = start + i as u16;
-                                mem.insert(addr, val);
-                                update_map.insert(addr, val);
-                            }
-                        }
-                        let _ = self.event_sender.try_send(SessionEvent::DataUpdated(update_map));
-                        Ok(Response::WriteMultipleRegisters(start, count))
-                    }
-                    Err(e) => Err(e),
-                }
-            }
-            Request::ReadCoils(start, count) => {
-                check_bounds(start, count, 2000).map(|_| {
-                    let mem = self.memory.read().unwrap();
-                    let values: Vec<bool> = (0..count).map(|i| mem.get(&(start + i)).copied().unwrap_or(0) != 0).collect();
-                    Response::ReadCoils(values)
-                })
-            }
-            Request::ReadDiscreteInputs(start, count) => {
-                check_bounds(start, count, 2000).map(|_| {
-                    let mem = self.memory.read().unwrap();
-                    let values: Vec<bool> = (0..count).map(|i| mem.get(&(start + i)).copied().unwrap_or(0) != 0).collect();
-                    Response::ReadDiscreteInputs(values)
-                })
-            }
-            Request::WriteSingleCoil(addr, val) => {
-                let int_val = if val { 1 } else { 0 };
-                {
-                    let mut mem = self.memory.write().unwrap();
-                    mem.insert(addr, int_val);
-                }
-                let mut update_map = HashMap::new();
-                update_map.insert(addr, int_val);
-                let _ = self.event_sender.try_send(SessionEvent::DataUpdated(update_map));
-                Ok(Response::WriteSingleCoil(addr, val))
-            }
-            _ => Err(ExceptionCode::IllegalFunction),
-        };
+        }
+    }
+    crc
+}
 
-        ready(res)
+fn rtu_request_frame_len(buf: &[u8]) -> Option<Option<usize>> {
+    let fc = *buf.get(1)?;
+    match fc {
+        0x01..=0x06 => Some(Some(8)),
+        0x0F | 0x10 => {
+            let byte_count = *buf.get(6)? as usize;
+            if byte_count > 246 {
+                Some(None)
+            } else {
+                Some(Some(9 + byte_count))
+            }
+        }
+        _ => Some(None),
+    }
+}
+
+fn append_crc16(frame: &mut Vec<u8>) {
+    let crc = crc16_modbus(frame);
+    frame.extend_from_slice(&crc.to_le_bytes());
+}
+
+fn pack_coils(bits: &[bool]) -> Vec<u8> {
+    let mut out = vec![0u8; bits.len().div_ceil(8)];
+    for (i, &b) in bits.iter().enumerate() {
+        if b {
+            out[i / 8] |= 1 << (i % 8);
+        }
+    }
+    out
+}
+
+fn encode_rtu_exception(unit_id: u8, fc: u8, ex: ExceptionCode) -> Vec<u8> {
+    let mut frame = vec![unit_id, fc | 0x80, u8::from(ex)];
+    append_crc16(&mut frame);
+    frame
+}
+
+fn process_rtu_frame(
+    frame: &[u8],
+    memory: &Arc<RwLock<HashMap<u16, u16>>>,
+    event_sender: &mpsc::Sender<SessionEvent>,
+) -> Vec<u8> {
+    let unit_id = frame[0];
+    let fc = frame[1];
+    let req_res: Result<Request<'static>, ExceptionCode> = match fc {
+        0x01 => Ok(Request::ReadCoils(
+            u16::from_be_bytes([frame[2], frame[3]]),
+            u16::from_be_bytes([frame[4], frame[5]]),
+        )),
+        0x02 => Ok(Request::ReadDiscreteInputs(
+            u16::from_be_bytes([frame[2], frame[3]]),
+            u16::from_be_bytes([frame[4], frame[5]]),
+        )),
+        0x03 => Ok(Request::ReadHoldingRegisters(
+            u16::from_be_bytes([frame[2], frame[3]]),
+            u16::from_be_bytes([frame[4], frame[5]]),
+        )),
+        0x04 => Ok(Request::ReadInputRegisters(
+            u16::from_be_bytes([frame[2], frame[3]]),
+            u16::from_be_bytes([frame[4], frame[5]]),
+        )),
+        0x05 => {
+            let addr = u16::from_be_bytes([frame[2], frame[3]]);
+            let raw = u16::from_be_bytes([frame[4], frame[5]]);
+            match raw {
+                0xFF00 => Ok(Request::WriteSingleCoil(addr, true)),
+                0x0000 => Ok(Request::WriteSingleCoil(addr, false)),
+                _ => Err(ExceptionCode::IllegalDataValue),
+            }
+        }
+        0x06 => Ok(Request::WriteSingleRegister(
+            u16::from_be_bytes([frame[2], frame[3]]),
+            u16::from_be_bytes([frame[4], frame[5]]),
+        )),
+        0x10 => {
+            let start = u16::from_be_bytes([frame[2], frame[3]]);
+            let count = u16::from_be_bytes([frame[4], frame[5]]);
+            let byte_count = frame[6] as usize;
+            if count == 0 || count > 123 || byte_count != count as usize * 2 {
+                Err(ExceptionCode::IllegalDataValue)
+            } else {
+                let vals: Vec<u16> = frame[7..7 + byte_count]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .collect();
+                Ok(Request::WriteMultipleRegisters(start, vals.into()))
+            }
+        }
+        _ => Err(ExceptionCode::IllegalFunction),
+    };
+
+    let resp = match req_res.and_then(|req| handle_slave_request(memory, event_sender, req)) {
+        Ok(r) => r,
+        Err(ex) => return encode_rtu_exception(unit_id, fc, ex),
+    };
+
+    let mut out = Vec::with_capacity(16);
+    out.push(unit_id);
+    out.push(fc);
+    match resp {
+        Response::ReadCoils(bits) | Response::ReadDiscreteInputs(bits) => {
+            let packed = pack_coils(&bits);
+            out.push(packed.len() as u8);
+            out.extend_from_slice(&packed);
+        }
+        Response::ReadHoldingRegisters(vals) | Response::ReadInputRegisters(vals) => {
+            out.push((vals.len() * 2) as u8);
+            for v in vals {
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        Response::WriteSingleCoil(addr, val) => {
+            out.extend_from_slice(&addr.to_be_bytes());
+            out.extend_from_slice(&(if val { 0xFF00u16 } else { 0x0000u16 }).to_be_bytes());
+        }
+        Response::WriteSingleRegister(addr, val) => {
+            out.extend_from_slice(&addr.to_be_bytes());
+            out.extend_from_slice(&val.to_be_bytes());
+        }
+        Response::WriteMultipleRegisters(start, count) => {
+            out.extend_from_slice(&start.to_be_bytes());
+            out.extend_from_slice(&count.to_be_bytes());
+        }
+        _ => return encode_rtu_exception(unit_id, fc, ExceptionCode::ServerDeviceFailure),
+    }
+    append_crc16(&mut out);
+    out
+}
+
+/// Generic RTU Slave loop over any async byte stream so serial ports and duplex tests share one path.
+/// Uses exact frame boundaries for RX/TX FrameLogged events instead of fragmented serial chunks.
+async fn serve_rtu_stream<T: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: T,
+    expected_unit_id: u8,
+    memory: Arc<RwLock<HashMap<u16, u16>>>,
+    event_sender: mpsc::Sender<SessionEvent>,
+) -> std::io::Result<()> {
+    let mut staging: Vec<u8> = Vec::with_capacity(256);
+    let mut chunk = [0u8; 256];
+
+    loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Serial stream closed",
+            ));
+        }
+        staging.extend_from_slice(&chunk[..n]);
+
+        while staging.len() >= 2 {
+            let Some(frame_len_opt) = rtu_request_frame_len(&staging) else {
+                break;
+            };
+            let Some(frame_len) = frame_len_opt else {
+                staging.remove(0);
+                continue;
+            };
+            if staging.len() < frame_len {
+                break;
+            }
+
+            let expected_crc = crc16_modbus(&staging[..frame_len - 2]);
+            let actual_crc = u16::from_le_bytes([staging[frame_len - 2], staging[frame_len - 1]]);
+            if expected_crc != actual_crc {
+                staging.remove(0);
+                continue;
+            }
+
+            let frame: Vec<u8> = staging.drain(..frame_len).collect();
+            let _ = event_sender.try_send(SessionEvent::FrameLogged(FramePayload {
+                direction: "RX".into(),
+                bytes: bytes_to_hex(&frame),
+                protocol: "RTU".into(),
+            }));
+
+            // Strict Unit ID filtering: silently drop frames addressed to other slaves on the bus.
+            if frame[0] != expected_unit_id {
+                continue;
+            }
+
+            let resp = process_rtu_frame(&frame, &memory, &event_sender);
+            stream.write_all(&resp).await?;
+            stream.flush().await?;
+            let _ = event_sender.try_send(SessionEvent::FrameLogged(FramePayload {
+                direction: "TX".into(),
+                bytes: bytes_to_hex(&resp),
+                protocol: "RTU".into(),
+            }));
+        }
     }
 }
 
@@ -627,8 +840,9 @@ impl SessionActor {
 
                 match (config.role.as_str(), config.protocol.as_str()) {
                     ("Slave", "TCP") => self.connect_slave_tcp(&config).await,
-                    ("Slave", _) => {
-                        self.set_state(FsmState::Error("RTU Slave not supported on this platform".into())).await;
+                    ("Slave", "RTU") => self.connect_slave_rtu(&config).await,
+                    ("Slave", other) => {
+                        self.set_state(FsmState::Error(format!("Unsupported Slave protocol: {}", other))).await;
                     }
                     (_, "TCP") => self.connect_master_tcp(&config).await,
                     _ => self.connect_master_rtu(&config).await,
@@ -783,7 +997,7 @@ impl SessionActor {
         }
     }
 
-    async fn connect_master_rtu(&mut self, config: &ConnectionConfig) {
+    fn open_serial_port(config: &ConnectionConfig) -> Result<tokio_serial::SerialStream, String> {
         let builder = tokio_serial::new(&config.serial_port, config.baud_rate)
             .data_bits(match config.data_bits {
                 7 => tokio_serial::DataBits::Seven,
@@ -798,15 +1012,55 @@ impl SessionActor {
                 "Odd" => tokio_serial::Parity::Odd,
                 _ => tokio_serial::Parity::None,
             });
-        match builder.open_native_async() {
+        builder
+            .open_native_async()
+            .map_err(|e| format!("Open serial {} failed: {}", config.serial_port, e))
+    }
+
+    async fn connect_slave_rtu(&mut self, config: &ConnectionConfig) {
+        let port = match Self::open_serial_port(config) {
+            Ok(p) => p,
+            Err(msg) => {
+                self.set_state(FsmState::Error(msg)).await;
+                return;
+            }
+        };
+
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        self.runtime = SessionRuntime::Slave(stop_tx);
+        self.set_state(FsmState::Connected).await;
+
+        let memory = self.memory.clone();
+        let event_sender = self.event_sender.clone();
+        let unit_id = config.unit_id;
+
+        tokio::spawn(async move {
+            tokio::select! {
+                res = serve_rtu_stream(port, unit_id, memory, event_sender.clone()) => {
+                    if let Err(e) = res {
+                        let _ = event_sender
+                            .send(SessionEvent::StateChanged(FsmState::Error(format!(
+                                "Serial error: {}",
+                                e
+                            ))))
+                            .await;
+                    }
+                }
+                _ = stop_rx => {}
+            }
+        });
+    }
+
+    async fn connect_master_rtu(&mut self, config: &ConnectionConfig) {
+        match Self::open_serial_port(config) {
             Ok(port) => {
                 let tap = WireTap::new(port, self.event_sender.clone(), "RTU".into());
                 let ctx = tokio_modbus::client::rtu::attach_slave(tap, Slave(config.unit_id));
                 self.runtime = SessionRuntime::Master(ctx);
                 self.set_state(FsmState::Connected).await;
             }
-            Err(e) => {
-                self.set_state(FsmState::Error(format!("Open serial {} failed: {}", config.serial_port, e))).await;
+            Err(msg) => {
+                self.set_state(FsmState::Error(msg)).await;
             }
         }
     }
@@ -1793,5 +2047,89 @@ mod tests {
 
         // Cleanup
         send_cmd(&master_cmd_tx, SessionCommand::Disconnect).await;
+    }
+
+    #[test]
+    fn test_crc16_modbus_vector() {
+        // Known vector from tokio-modbus RTU codec tests: [0x01, 0x03, 0x08, 0x2B, 0x00, 0x02] -> CRC [0xB6, 0x63]
+        let frame = [0x01u8, 0x03, 0x08, 0x2B, 0x00, 0x02];
+        assert_eq!(crc16_modbus(&frame).to_le_bytes(), [0xB6, 0x63]);
+    }
+
+    #[tokio::test]
+    async fn test_rtu_slave_duplex_loopback_and_unit_id_filter() {
+        let (slave_io, master_io) = tokio::io::duplex(1024);
+        let memory = Arc::new(RwLock::new(HashMap::new()));
+        let (slave_evt_tx, mut slave_evt_rx) = mpsc::channel(64);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server_mem = memory.clone();
+        let server_tx = slave_evt_tx.clone();
+        let server_task = tokio::spawn(async move {
+            tokio::select! {
+                res = serve_rtu_stream(slave_io, 1, server_mem, server_tx) => res,
+                _ = stop_rx => Ok(()),
+            }
+        });
+
+        let mut ctx = tokio_modbus::client::rtu::attach_slave(master_io, Slave(1));
+
+        // 1. Write single register (0x06) + read holding registers (0x03)
+        ctx.write_single_register(5, 1234).await.unwrap().unwrap();
+        let regs = ctx.read_holding_registers(5, 1).await.unwrap().unwrap();
+        assert_eq!(regs, vec![1234]);
+
+        // 2. Write multiple registers (0x10) + read input registers (0x04)
+        ctx.write_multiple_registers(10, &[111, 222, 333]).await.unwrap().unwrap();
+        let in_regs = ctx.read_input_registers(10, 3).await.unwrap().unwrap();
+        assert_eq!(in_regs, vec![111, 222, 333]);
+
+        // 3. Write single coil (0x05) + read coils (0x01) + read discrete inputs (0x02)
+        ctx.write_single_coil(2, true).await.unwrap().unwrap();
+        let coils = ctx.read_coils(0, 4).await.unwrap().unwrap();
+        assert_eq!(coils, vec![false, false, true, false]);
+        let discrete = ctx.read_discrete_inputs(0, 4).await.unwrap().unwrap();
+        assert_eq!(discrete, vec![false, false, true, false]);
+
+        // Verify DataUpdated and RTU FrameLogged events emitted
+        let mut saw_rx = false;
+        let mut saw_tx = false;
+        let mut saw_update = false;
+        while let Ok(evt) = slave_evt_rx.try_recv() {
+            match evt {
+                SessionEvent::FrameLogged(f) if f.protocol == "RTU" && f.direction == "RX" => saw_rx = true,
+                SessionEvent::FrameLogged(f) if f.protocol == "RTU" && f.direction == "TX" => saw_tx = true,
+                SessionEvent::DataUpdated(m) if m.get(&5) == Some(&1234) => saw_update = true,
+                _ => {}
+            }
+        }
+        assert!(saw_rx && saw_tx, "Expected RTU RX and TX FrameLogged events");
+        assert!(saw_update, "Expected DataUpdated event for written register");
+
+        // 4. Mismatched Unit ID (2 != 1): Slave must silently drop, Master must time out
+        ctx.set_slave(Slave(2));
+        let mismatch_res = tokio::time::timeout(
+            Duration::from_millis(200),
+            ctx.read_holding_registers(0, 1),
+        )
+        .await;
+        assert!(mismatch_res.is_err(), "Expected timeout when Master targets mismatched RTU Unit ID");
+
+        // 5. Verify mismatched request was logged on RX, with NO TX response
+        let mut saw_mismatch_rx = false;
+        let mut saw_mismatch_tx = false;
+        while let Ok(evt) = slave_evt_rx.try_recv() {
+            match evt {
+                SessionEvent::FrameLogged(f) if f.direction == "RX" => saw_mismatch_rx = true,
+                SessionEvent::FrameLogged(f) if f.direction == "TX" => saw_mismatch_tx = true,
+                _ => {}
+            }
+        }
+        assert!(saw_mismatch_rx, "Mismatched RTU request should still be visible in RX wire log");
+        assert!(!saw_mismatch_tx, "Mismatched RTU request must not emit a TX response");
+
+        // 6. Clean stop via stop_tx
+        let _ = stop_tx.send(());
+        assert!(server_task.await.unwrap().is_ok());
     }
 }
